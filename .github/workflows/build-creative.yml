@@ -1,0 +1,96 @@
+name: Build Creative Terraria Mod
+
+on:
+  push:
+    paths:
+      - "Creative (1).zip"
+      - ".github/workflows/build-creative.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Creative.tmod
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract mod source
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE "Creative (1).zip"
+          if (-not (Test-Path -LiteralPath $archive)) {
+            throw "Creative (1).zip was not found in the repository root."
+          }
+
+          $destination = Join-Path $env:RUNNER_TEMP "creative-mod-source"
+          if (Test-Path -LiteralPath $destination) {
+            Remove-Item -LiteralPath $destination -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+
+          $modFolder = Get-ChildItem -LiteralPath $destination -Directory -Recurse |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "build.txt") } |
+            Select-Object -First 1
+
+          if (-not $modFolder) {
+            throw "No tModLoader mod source folder containing build.txt was found in the ZIP."
+          }
+
+          "MOD_SOURCE_PATH=$($modFolder.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Mod source folder: $($modFolder.FullName)"
+          Get-ChildItem -LiteralPath $modFolder.FullName -Recurse -File |
+            Select-Object -ExpandProperty FullName
+
+      - name: Set up NuGet
+        uses: warrenbuckley/Setup-Nuget@v1
+
+      - name: Install tModLoader build tools
+        uses: chi-rei-den/ModLoaderTools@v1
+        with:
+          command: setup
+
+      - name: Build mod
+        uses: chi-rei-den/ModLoaderTools@v1
+        with:
+          command: build
+          path: ${{ env.MOD_SOURCE_PATH }}
+
+      - name: Locate generated .tmod
+        shell: pwsh
+        run: |
+          $candidateRoots = @(
+            (Join-Path $env:USERPROFILE "Documents\My Games\Terraria\ModLoader\Mods"),
+            (Join-Path $env:USERPROFILE "Documents\My Games\Terraria\tModLoader\Mods"),
+            (Join-Path $env:APPDATA "Terraria\tModLoader\Mods"),
+            (Join-Path $env:USERPROFILE "Documents\My Games\Terraria\tModLoader\Workshop")
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+
+          $matches = @()
+          foreach ($root in $candidateRoots) {
+            $matches += Get-ChildItem -LiteralPath $root -Filter "Creative.tmod" -File -Recurse -ErrorAction SilentlyContinue
+          }
+
+          if ($matches.Count -eq 0) {
+            $matches = @(Get-ChildItem -LiteralPath $env:USERPROFILE -Filter "Creative.tmod" -File -Recurse -ErrorAction SilentlyContinue)
+          }
+
+          if ($matches.Count -eq 0) {
+            throw "Build step completed but Creative.tmod could not be located."
+          }
+
+          $modFile = $matches | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          "MOD_FILE_PATH=$($modFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Generated mod: $($modFile.FullName)"
+          Write-Host "Size: $($modFile.Length) bytes"
+
+      - name: Upload .tmod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Creative-tmod
+          path: ${{ env.MOD_FILE_PATH }}
+          if-no-files-found: error
+          retention-days: 14
