@@ -18,6 +18,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
       - name: Extract mod source
         shell: pwsh
         run: |
@@ -40,49 +45,107 @@ jobs:
             throw "No tModLoader mod source folder containing build.txt was found in the ZIP."
           }
 
-          "MOD_SOURCE_PATH=$($modFolder.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MOD_SOURCE_ARCHIVE_PATH=$($modFolder.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Mod source folder: $($modFolder.FullName)"
+          Write-Host "--- build.txt ---"
+          Get-Content -LiteralPath (Join-Path $modFolder.FullName "build.txt")
+          Write-Host "--- source files ---"
           Get-ChildItem -LiteralPath $modFolder.FullName -Recurse -File |
             Select-Object -ExpandProperty FullName
 
-      - name: Set up NuGet
-        uses: warrenbuckley/Setup-Nuget@v1
+      - name: Download stable tModLoader release
+        shell: pwsh
+        run: |
+          $headers = @{
+            "User-Agent" = "Creative-Terraria-Mod-CI"
+            "Accept" = "application/vnd.github+json"
+          }
 
-      - name: Install tModLoader build tools
-        uses: chi-rei-den/ModLoaderTools@v1
-        with:
-          command: setup
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/tModLoader/tModLoader/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -eq "tModLoader.zip" } | Select-Object -First 1
 
-      - name: Build mod
-        uses: chi-rei-den/ModLoaderTools@v1
-        with:
-          command: build
-          path: ${{ env.MOD_SOURCE_PATH }}
+          if (-not $asset) {
+            throw "The latest stable tModLoader release did not include tModLoader.zip."
+          }
+
+          Write-Host "Using tModLoader release: $($release.tag_name)"
+          $archive = Join-Path $env:RUNNER_TEMP "tModLoader.zip"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+
+          if ($asset.digest -match "^sha256:(.+)$") {
+            $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $Matches[1].ToLowerInvariant()) {
+              throw "The downloaded tModLoader archive failed its SHA-256 check."
+            }
+          }
+
+          $installDir = Join-Path $env:RUNNER_TEMP "tModLoader"
+          if (Test-Path -LiteralPath $installDir) {
+            Remove-Item -LiteralPath $installDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $installDir -Force
+
+          $tmlDll = Get-ChildItem -LiteralPath $installDir -Filter "tModLoader.dll" -File -Recurse |
+            Select-Object -First 1
+          if (-not $tmlDll) {
+            throw "tModLoader.dll was not found in the official release archive."
+          }
+
+          $tmlRoot = $tmlDll.Directory.FullName
+          $modName = "Creative"
+          $modBuildDir = Join-Path (Join-Path $tmlRoot "ModSources") $modName
+          New-Item -ItemType Directory -Path $modBuildDir -Force | Out-Null
+          Copy-Item -Path (Join-Path $env:MOD_SOURCE_ARCHIVE_PATH "*") -Destination $modBuildDir -Recurse -Force
+
+          $saveDir = Join-Path $env:RUNNER_TEMP "creative-tml-save"
+          New-Item -ItemType Directory -Path $saveDir -Force | Out-Null
+
+          "TML_ROOT=$tmlRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TML_DLL_PATH=$($tmlDll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MOD_BUILD_DIR=$modBuildDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TML_SAVE_DIR=$saveDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build mod with tModLoader
+        shell: pwsh
+        run: |
+          Write-Host "Building mod from: $env:MOD_BUILD_DIR"
+          Write-Host "Using tModLoader: $env:TML_DLL_PATH"
+          Push-Location $env:TML_ROOT
+          try {
+            dotnet $env:TML_DLL_PATH -build $env:MOD_BUILD_DIR -tmlsavedirectory $env:TML_SAVE_DIR
+            $buildExitCode = $LASTEXITCODE
+          }
+          finally {
+            Pop-Location
+          }
+
+          if ($buildExitCode -ne 0) {
+            throw "tModLoader build failed with exit code $buildExitCode."
+          }
 
       - name: Locate generated .tmod
         shell: pwsh
         run: |
-          $candidateRoots = @(
-            (Join-Path $env:USERPROFILE "Documents\My Games\Terraria\ModLoader\Mods"),
-            (Join-Path $env:USERPROFILE "Documents\My Games\Terraria\tModLoader\Mods"),
-            (Join-Path $env:APPDATA "Terraria\tModLoader\Mods"),
-            (Join-Path $env:USERPROFILE "Documents\My Games\Terraria\tModLoader\Workshop")
-          ) | Where-Object { Test-Path -LiteralPath $_ }
-
+          $modsDir = Join-Path $env:TML_SAVE_DIR "Mods"
           $matches = @()
-          foreach ($root in $candidateRoots) {
-            $matches += Get-ChildItem -LiteralPath $root -Filter "Creative.tmod" -File -Recurse -ErrorAction SilentlyContinue
+          if (Test-Path -LiteralPath $modsDir) {
+            $matches = @(Get-ChildItem -LiteralPath $modsDir -Filter "*.tmod" -File -Recurse)
           }
 
           if ($matches.Count -eq 0) {
-            $matches = @(Get-ChildItem -LiteralPath $env:USERPROFILE -Filter "Creative.tmod" -File -Recurse -ErrorAction SilentlyContinue)
+            throw "The build completed without producing a .tmod file in the tModLoader Mods output folder."
           }
 
-          if ($matches.Count -eq 0) {
-            throw "Build step completed but Creative.tmod could not be located."
+          $modFile = $matches | Where-Object { $_.BaseName -ieq "Creative" } | Select-Object -First 1
+          if (-not $modFile -and $matches.Count -eq 1) {
+            $modFile = $matches[0]
+          }
+          if (-not $modFile) {
+            $found = ($matches | ForEach-Object { $_.Name }) -join ", "
+            throw "Could not identify Creative.tmod. Files found: $found"
           }
 
-          $modFile = $matches | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           "MOD_FILE_PATH=$($modFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Generated mod: $($modFile.FullName)"
           Write-Host "Size: $($modFile.Length) bytes"
